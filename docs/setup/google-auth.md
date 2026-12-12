@@ -74,7 +74,8 @@ When the app is deployed, add its address too:
 
 - Google → your OAuth client → **Authorized JavaScript origins**: `https://<your-app>.vercel.app`
 - Supabase → **Authentication → URL Configuration → Redirect URLs**:
-  `https://<your-app>.vercel.app/auth/callback`, and set **Site URL** to the Vercel address.
+  `https://<your-app>.vercel.app/auth/callback**` (keep the `**` so the `?next=` return path
+  survives), and set **Site URL** to the Vercel address.
 
 ## 5. Paste the keys into Supabase
 
@@ -91,7 +92,8 @@ When the app is deployed, add its address too:
 Already configured for you (no action needed) under **Authentication → URL Configuration**:
 
 - Site URL: `http://localhost:5173`
-- Redirect URLs: `http://localhost:5173/auth/callback`
+- Redirect URLs: `http://localhost:5173/auth/callback**` (dev) and
+  `http://localhost:4173/auth/callback**` (preview). The `**` lets `?next=/some/page` through.
 
 ## 6. Check that it works
 
@@ -108,6 +110,6 @@ Already configured for you (no action needed) under **Authentication → URL Con
 | --- | --- |
 | `redirect_uri_mismatch` (Google page) | The redirect URI in step 3.5 must be exactly `https://<PROJECT_REF>.supabase.co/auth/v1/callback` — no extra `/`, `https`, not `http`. |
 | "Access blocked: app has not completed verification" / only some accounts work | The app is still in *Testing*: do step 2.7 (Publish app). |
-| Back on the app but not signed in, or "redirect URL not allowed" | The app's callback (`http://localhost:5173/auth/callback`) must be in Supabase **Redirect URLs**. |
+| Back on the app but not signed in, or "redirect URL not allowed" | `http://localhost:5173/auth/callback**` must be in Supabase **Redirect URLs** (with the `**`). |
 | Signed in but `role` is `student` for the teacher | The teacher email in `public.teacher_emails` must match the Google account exactly. Fix it in the SQL editor: `insert into public.teacher_emails (email) values ('you@gmail.com');` — the role updates automatically. |
 | "Unsupported provider: provider is not enabled" | Step 5.3 (Enable) and Save were not done. |
