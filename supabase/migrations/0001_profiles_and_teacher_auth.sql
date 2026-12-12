@@ -86,8 +86,12 @@ begin
     v_email,
     coalesce(new.raw_user_meta_data ->> 'full_name', new.raw_user_meta_data ->> 'name'),
     coalesce(new.raw_user_meta_data ->> 'avatar_url', new.raw_user_meta_data ->> 'picture'),
+    -- teacher only for a verified Google identity: an email/password sign-up with the
+    -- teacher's address must never become teacher.
     case
-      when exists (select 1 from public.teacher_emails t where t.email = v_email) then 'teacher'
+      when new.email_confirmed_at is not null
+       and new.raw_app_meta_data ->> 'provider' = 'google'
+       and exists (select 1 from public.teacher_emails t where t.email = v_email) then 'teacher'
       else 'student'
     end
   );
@@ -101,6 +105,40 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_auth_user();
 
+-- Keep email and role in step when Supabase updates the auth user (email change,
+-- email confirmed, identity linked). Same rule as on insert.
+create or replace function public.handle_auth_user_updated()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_email text := lower(btrim(coalesce(new.email, '')));
+begin
+  update public.profiles p
+  set email = v_email,
+      role = case
+        when new.email_confirmed_at is not null
+         and coalesce(new.raw_app_meta_data -> 'providers', '[]'::jsonb) ? 'google'
+         and exists (select 1 from public.teacher_emails t where t.email = v_email) then 'teacher'
+        else 'student'
+      end
+  where p.id = new.id;
+  return new;
+end;
+$$;
+
+revoke all on function public.handle_auth_user_updated() from public, anon, authenticated;
+
+create trigger on_auth_user_updated
+  after update of email, email_confirmed_at, raw_app_meta_data on auth.users
+  for each row
+  when (old.email is distinct from new.email
+        or old.email_confirmed_at is distinct from new.email_confirmed_at
+        or old.raw_app_meta_data -> 'providers' is distinct from new.raw_app_meta_data -> 'providers')
+  execute function public.handle_auth_user_updated();
+
 -- Keep roles in step when the allowlist changes after a user already signed in.
 create or replace function public.sync_teacher_role()
 returns trigger
@@ -110,7 +148,12 @@ set search_path = ''
 as $$
 begin
   if tg_op = 'INSERT' then
-    update public.profiles set role = 'teacher' where lower(email) = new.email;
+    update public.profiles p set role = 'teacher'
+    from auth.users u
+    where u.id = p.id
+      and lower(p.email) = new.email
+      and u.email_confirmed_at is not null
+      and coalesce(u.raw_app_meta_data -> 'providers', '[]'::jsonb) ? 'google';
     return new;
   else
     update public.profiles set role = 'student' where lower(email) = old.email;

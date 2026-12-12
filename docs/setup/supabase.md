@@ -25,7 +25,8 @@ Never put the DB password or the `service_role` key into frontend code or `PUBLI
 
 ## Login
 
-Google sign-in only (Supabase Auth). Setup steps: [google-auth.md](google-auth.md).
+Google sign-in only (Supabase Auth). Email/password sign-up is disabled (`config.toml` and the
+hosted project). Setup steps: [google-auth.md](google-auth.md).
 The teacher is not identified by a password but by an **email allowlist**
 (`public.teacher_emails`).
 
@@ -52,9 +53,14 @@ The teacher is not identified by a password but by an **email allowlist**
 ### Functions and triggers
 
 - `on_auth_user_created` (after insert on `auth.users`) → `handle_new_auth_user()`: creates the
-  profile from Google metadata; role is `teacher` when the email is in `teacher_emails`.
+  profile from Google metadata; role is `teacher` only when the email is in `teacher_emails`
+  **and** it is a verified Google identity (an email/password account with the teacher's address
+  stays `student`).
+- `on_auth_user_updated` (after update of email / confirmation / linked providers on
+  `auth.users`) → `handle_auth_user_updated()`: copies the new email and recomputes the role.
 - `teacher_emails_sync_role` (after insert/delete on `teacher_emails`): promotes / demotes an
-  existing profile, so adding a teacher email later works without re-login tricks.
+  existing profile (verified Google accounts only), so adding a teacher email later works
+  without re-login tricks.
 - `public.is_teacher()`: `security definer`, `stable`, empty `search_path`; true when the caller's
   profile role is `teacher`. Use it in future RLS policies (quizzes, results, …).
 
