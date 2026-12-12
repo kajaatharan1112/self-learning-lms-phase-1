@@ -52,17 +52,21 @@ The teacher is not identified by a password but by an **email allowlist**
 
 ### Functions and triggers
 
-- `on_auth_user_created` (after insert on `auth.users`) → `handle_new_auth_user()`: creates the
-  profile from Google metadata; role is `teacher` only when the email is in `teacher_emails`
-  **and** it is a verified Google identity (an email/password account with the teacher's address
-  stays `student`).
-- `on_auth_user_updated` (after update of email / confirmation / linked providers on
-  `auth.users`) → `handle_auth_user_updated()`: copies the new email and recomputes the role.
-- `teacher_emails_sync_role` (after insert/delete on `teacher_emails`): promotes / demotes an
-  existing profile (verified Google accounts only), so adding a teacher email later works
-  without re-login tricks.
-- `public.is_teacher()`: `security definer`, `stable`, empty `search_path`; true when the caller's
-  profile role is `teacher`. Use it in future RLS policies (quizzes, results, …).
+- `public.compute_role(user_id)` — the single role rule: `teacher` only when the user has a
+  **Google identity** (`auth.identities`) whose Google-verified email is in `teacher_emails`;
+  otherwise `student`. It ignores the changeable `auth.users.email`, so an email/password account
+  or a changed primary email with the teacher's address never becomes teacher. Not callable by
+  API users.
+- `on_auth_user_created` (after insert on `auth.users`) → creates the profile from Google
+  metadata (name, picture).
+- `on_auth_identity_changed` (after insert/update/delete on `auth.identities`) → recomputes the
+  role. Supabase writes the identity right after the user row, so this is what sets `teacher`.
+- `on_auth_user_updated` (after update of email on `auth.users`) → copies the new email into the
+  profile (display only).
+- `teacher_emails_sync_role` (after insert/delete on `teacher_emails`) → recomputes roles of users
+  with that Google email, so adding or removing a teacher later works without re-login.
+- `public.is_teacher()` — `security definer`, `stable`, empty `search_path`; true when the caller's
+  profile role is `teacher`. Use it in future RLS policies (quizzes, results, ...).
 
 ### Access rules (RLS on every table)
 

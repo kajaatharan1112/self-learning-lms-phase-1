@@ -6,24 +6,36 @@ create extension if not exists pgtap with schema extensions;
 
 select plan(24);
 
+-- Helper: create an auth user + identity the way GoTrue does (user row first, then identity).
+create function pg_temp.make_user(p_id uuid, p_email text, p_provider text, p_verified boolean, p_meta jsonb)
+returns void language plpgsql as $$
+begin
+  insert into auth.users (id, email, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  values (p_id, p_email, now(),
+          jsonb_build_object('provider', p_provider, 'providers', jsonb_build_array(p_provider)),
+          p_meta, 'authenticated', 'authenticated');
+  insert into auth.identities (provider_id, user_id, provider, identity_data)
+  values (p_id::text, p_id, p_provider,
+          p_meta || jsonb_build_object('sub', p_id::text, 'email', p_email, 'email_verified', p_verified));
+end $$;
+
 -- ------------------------------------------------------------
 -- fixtures (as postgres): an allowlisted teacher + two students
 -- ------------------------------------------------------------
 insert into public.teacher_emails (email) values ('teacher.test@example.com');
 
-insert into auth.users (id, email, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, aud, role) values
-  ('11111111-1111-1111-1111-111111111111', 'Teacher.Test@Example.com', now(), '{"provider":"google","providers":["google"]}',
-   '{"full_name":"Test Teacher","avatar_url":"https://example.com/t.png"}', 'authenticated', 'authenticated'),
-  ('22222222-2222-2222-2222-222222222222', 'student.one@example.com', now(), '{"provider":"google","providers":["google"]}',
-   '{"name":"Student One","picture":"https://example.com/s1.png"}', 'authenticated', 'authenticated'),
-  ('33333333-3333-3333-3333-333333333333', 'student.two@example.com', now(), '{"provider":"google","providers":["google"]}',
-   '{"full_name":"Student Two"}', 'authenticated', 'authenticated');
+select pg_temp.make_user('11111111-1111-1111-1111-111111111111', 'Teacher.Test@Example.com', 'google', true,
+  '{"full_name":"Test Teacher","avatar_url":"https://example.com/t.png"}');
+select pg_temp.make_user('22222222-2222-2222-2222-222222222222', 'student.one@example.com', 'google', true,
+  '{"name":"Student One","picture":"https://example.com/s1.png"}');
+select pg_temp.make_user('33333333-3333-3333-3333-333333333333', 'student.two@example.com', 'google', true,
+  '{"full_name":"Student Two"}');
 
 -- ------------------------------------------------------------
--- trigger: profile created from Google metadata, role from allowlist
+-- triggers: profile from Google metadata, role from verified Google identity
 -- ------------------------------------------------------------
 select is((select role from public.profiles where id = '11111111-1111-1111-1111-111111111111'),
-  'teacher', 'allowlisted email (case-insensitive) gets role teacher');
+  'teacher', 'allowlisted verified Google email (case-insensitive) gets role teacher');
 select is((select email from public.profiles where id = '11111111-1111-1111-1111-111111111111'),
   'teacher.test@example.com', 'email is stored lower-cased');
 select is((select role from public.profiles where id = '22222222-2222-2222-2222-222222222222'),
@@ -33,38 +45,33 @@ select is((select full_name from public.profiles where id = '22222222-2222-2222-
 select is((select avatar_url from public.profiles where id = '22222222-2222-2222-2222-222222222222'),
   'https://example.com/s1.png', 'avatar_url falls back to metadata "picture"');
 
--- an email/password (or unverified) account using a teacher address stays student
-insert into public.teacher_emails (email) values ('fake.teacher@example.com');
-insert into auth.users (id, email, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, aud, role) values
-  ('44444444-4444-4444-4444-444444444444', 'fake.teacher@example.com', now(),
-   '{"provider":"email","providers":["email"]}', '{}', 'authenticated', 'authenticated'),
-  ('55555555-5555-5555-5555-555555555555', 'fake.teacher2@example.com', null,
-   '{"provider":"google","providers":["google"]}', '{}', 'authenticated', 'authenticated');
+-- impostors with a teacher address stay student
+insert into public.teacher_emails (email) values ('fake.teacher@example.com'), ('fake.teacher2@example.com');
+select pg_temp.make_user('44444444-4444-4444-4444-444444444444', 'fake.teacher@example.com', 'email', true, '{}');
 select is((select role from public.profiles where id = '44444444-4444-4444-4444-444444444444'),
-  'student', 'email/password sign-up with a teacher address does not become teacher');
-insert into public.teacher_emails (email) values ('fake.teacher2@example.com');
+  'student', 'email/password account with a teacher address stays student');
+select pg_temp.make_user('55555555-5555-5555-5555-555555555555', 'fake.teacher2@example.com', 'google', false, '{}');
 select is((select role from public.profiles where id = '55555555-5555-5555-5555-555555555555'),
-  'student', 'allowlist sync does not promote an unverified account');
-delete from auth.users where id in ('44444444-4444-4444-4444-444444444444','55555555-5555-5555-5555-555555555555');
-delete from public.teacher_emails where email like 'fake.teacher%';
+  'student', 'unverified Google email stays student');
 
--- auth user updates keep profile in step
+-- changing the primary email to a teacher address does not promote
 update auth.users set email = 'teacher.test@example.com' where id = '22222222-2222-2222-2222-222222222222';
 select is((select role from public.profiles where id = '22222222-2222-2222-2222-222222222222'),
-  'teacher', 'email change to an allowlisted verified address recomputes role');
-update auth.users set email = 'student.one@example.com' where id = '22222222-2222-2222-2222-222222222222';
+  'student', 'changing auth.users.email to a teacher address does not promote');
 select is((select email from public.profiles where id = '22222222-2222-2222-2222-222222222222'),
-  'student.one@example.com', 'email change is copied to profiles');
-select is((select role from public.profiles where id = '22222222-2222-2222-2222-222222222222'),
-  'student', 'email change away from the allowlist demotes');
+  'teacher.test@example.com', 'email change is copied to profiles');
+update auth.users set email = 'student.one@example.com' where id = '22222222-2222-2222-2222-222222222222';
 
 -- allowlist sync after sign-in
 insert into public.teacher_emails (email) values ('student.two@example.com');
 select is((select role from public.profiles where id = '33333333-3333-3333-3333-333333333333'),
-  'teacher', 'adding an email to the allowlist promotes an existing profile');
+  'teacher', 'adding an email to the allowlist promotes an existing Google profile');
 delete from public.teacher_emails where email = 'student.two@example.com';
 select is((select role from public.profiles where id = '33333333-3333-3333-3333-333333333333'),
   'student', 'removing an email from the allowlist demotes the profile');
+
+delete from auth.users where id in ('44444444-4444-4444-4444-444444444444', '55555555-5555-5555-5555-555555555555');
+delete from public.teacher_emails where email like 'fake.teacher%';
 
 -- ------------------------------------------------------------
 -- as a student
@@ -82,6 +89,9 @@ select lives_ok(
 select throws_ok(
   $$update public.profiles set role = 'teacher' where id = '22222222-2222-2222-2222-222222222222'$$,
   '42501', null, 'student cannot change own role');
+select throws_ok(
+  $$select public.compute_role('22222222-2222-2222-2222-222222222222')$$,
+  '42501', null, 'API users cannot call compute_role()');
 
 update public.profiles set full_name = 'Hacked' where id = '33333333-3333-3333-3333-333333333333';
 reset role;
@@ -108,7 +118,6 @@ reset role;
 set local role anon;
 set local request.jwt.claims = '{"role":"anon"}';
 select is((select count(*)::int from public.profiles), 0, 'anon reads an empty profiles list');
-
 select throws_ok('select * from public.teacher_emails', '42501', null, 'anon cannot read teacher_emails');
 
 select * from finish();

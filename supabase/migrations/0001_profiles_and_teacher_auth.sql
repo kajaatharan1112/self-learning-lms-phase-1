@@ -68,7 +68,33 @@ create trigger profiles_set_updated_at
   for each row execute function public.set_updated_at();
 
 -- ============================================================
--- new auth user -> profile
+-- role rule (single source of truth)
+-- ============================================================
+-- A user is 'teacher' only when they have a Google identity whose Google-verified
+-- email is on the allowlist. This uses auth.identities (what Google asserted),
+-- not the mutable auth.users.email, so an email/password account or a changed
+-- primary email with the teacher's address can never become teacher.
+create or replace function public.compute_role(p_user_id uuid)
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select case when exists (
+    select 1
+    from auth.identities i
+    join public.teacher_emails t on t.email = lower(btrim(i.identity_data ->> 'email'))
+    where i.user_id = p_user_id
+      and i.provider = 'google'
+      and coalesce((i.identity_data ->> 'email_verified')::boolean, false)
+  ) then 'teacher' else 'student' end;
+$$;
+
+revoke all on function public.compute_role(uuid) from public, anon, authenticated;
+
+-- ============================================================
+-- auth.users -> profile
 -- ============================================================
 
 create or replace function public.handle_new_auth_user()
@@ -77,23 +103,16 @@ language plpgsql
 security definer
 set search_path = ''
 as $$
-declare
-  v_email text := lower(btrim(coalesce(new.email, '')));
 begin
+  -- GoTrue inserts the auth.identities row after auth.users, so the role is
+  -- usually 'student' here and is set by on_auth_identity_changed right after.
   insert into public.profiles (id, email, full_name, avatar_url, role)
   values (
     new.id,
-    v_email,
+    lower(btrim(coalesce(new.email, ''))),
     coalesce(new.raw_user_meta_data ->> 'full_name', new.raw_user_meta_data ->> 'name'),
     coalesce(new.raw_user_meta_data ->> 'avatar_url', new.raw_user_meta_data ->> 'picture'),
-    -- teacher only for a verified Google identity: an email/password sign-up with the
-    -- teacher's address must never become teacher.
-    case
-      when new.email_confirmed_at is not null
-       and new.raw_app_meta_data ->> 'provider' = 'google'
-       and exists (select 1 from public.teacher_emails t where t.email = v_email) then 'teacher'
-      else 'student'
-    end
+    public.compute_role(new.id)
   );
   return new;
 end;
@@ -105,26 +124,17 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_auth_user();
 
--- Keep email and role in step when Supabase updates the auth user (email change,
--- email confirmed, identity linked). Same rule as on insert.
+-- Copy a changed email into the profile (display only; the role does not depend on it).
 create or replace function public.handle_auth_user_updated()
 returns trigger
 language plpgsql
 security definer
 set search_path = ''
 as $$
-declare
-  v_email text := lower(btrim(coalesce(new.email, '')));
 begin
-  update public.profiles p
-  set email = v_email,
-      role = case
-        when new.email_confirmed_at is not null
-         and coalesce(new.raw_app_meta_data -> 'providers', '[]'::jsonb) ? 'google'
-         and exists (select 1 from public.teacher_emails t where t.email = v_email) then 'teacher'
-        else 'student'
-      end
-  where p.id = new.id;
+  update public.profiles
+  set email = lower(btrim(coalesce(new.email, '')))
+  where id = new.id;
   return new;
 end;
 $$;
@@ -132,33 +142,49 @@ $$;
 revoke all on function public.handle_auth_user_updated() from public, anon, authenticated;
 
 create trigger on_auth_user_updated
-  after update of email, email_confirmed_at, raw_app_meta_data on auth.users
+  after update of email on auth.users
   for each row
-  when (old.email is distinct from new.email
-        or old.email_confirmed_at is distinct from new.email_confirmed_at
-        or old.raw_app_meta_data -> 'providers' is distinct from new.raw_app_meta_data -> 'providers')
+  when (old.email is distinct from new.email)
   execute function public.handle_auth_user_updated();
 
--- Keep roles in step when the allowlist changes after a user already signed in.
+-- Recompute the role whenever an identity is added, changed or removed.
+create or replace function public.handle_auth_identity_changed()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_user uuid := coalesce(new.user_id, old.user_id);
+begin
+  update public.profiles set role = public.compute_role(v_user) where id = v_user;
+  return null;
+end;
+$$;
+
+revoke all on function public.handle_auth_identity_changed() from public, anon, authenticated;
+
+create trigger on_auth_identity_changed
+  after insert or update or delete on auth.identities
+  for each row execute function public.handle_auth_identity_changed();
+
+-- Recompute roles when the allowlist changes after users already signed in.
 create or replace function public.sync_teacher_role()
 returns trigger
 language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  v_email text := coalesce(new.email, old.email);
 begin
-  if tg_op = 'INSERT' then
-    update public.profiles p set role = 'teacher'
-    from auth.users u
-    where u.id = p.id
-      and lower(p.email) = new.email
-      and u.email_confirmed_at is not null
-      and coalesce(u.raw_app_meta_data -> 'providers', '[]'::jsonb) ? 'google';
-    return new;
-  else
-    update public.profiles set role = 'student' where lower(email) = old.email;
-    return old;
-  end if;
+  update public.profiles p
+  set role = public.compute_role(p.id)
+  where p.id in (
+    select i.user_id from auth.identities i
+    where i.provider = 'google' and lower(btrim(i.identity_data ->> 'email')) = v_email
+  );
+  return null;
 end;
 $$;
 
