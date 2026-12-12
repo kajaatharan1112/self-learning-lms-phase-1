@@ -17,6 +17,9 @@ import {
  * - PAGES cache: HTML / __data.json of pages the user opened. Network-first, cache fallback.
  *   Holds personal data, so it is wiped on sign-out and on every new version.
  * Never cached: non-GET, cross-origin (Supabase, Google), and /auth/* requests.
+ * PAGES is also wiped when the sign-out POST passes through (works without page JS) and
+ * whenever a page request is redirected to /login (session expired or revoked), so a shared
+ * laptop never serves the previous student's pages.
  */
 const SHELL = `shell-${version}`;
 const PAGES = `pages-${version}`;
@@ -65,7 +68,9 @@ async function cacheFirst(request: Request): Promise<Response> {
 async function networkFirstPage(request: Request): Promise<Response> {
 	try {
 		const response = await fetch(request);
-		if (response.ok && !response.redirected && response.type === 'basic') {
+		if (response.redirected && new URL(response.url).pathname === '/login') {
+			await caches.delete(PAGES);
+		} else if (response.ok && !response.redirected && response.type === 'basic') {
 			const cache = await caches.open(PAGES);
 			await cache.put(request, response.clone());
 		}
@@ -91,9 +96,14 @@ async function networkWithCacheFallback(request: Request): Promise<Response> {
 
 self.addEventListener('fetch', (event) => {
 	const { request } = event;
+	const url = new URL(request.url);
+
+	if (request.method === 'POST' && url.pathname === '/auth/sign-out') {
+		event.waitUntil(caches.delete(PAGES)); // let the request go to the network untouched
+		return;
+	}
 	if (request.method !== 'GET') return;
 
-	const url = new URL(request.url);
 	if (url.origin !== self.location.origin) return;
 	if (url.pathname.startsWith('/auth/')) return;
 
