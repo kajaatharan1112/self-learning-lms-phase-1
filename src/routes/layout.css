@@ -1,0 +1,12 @@
+@import 'tailwindcss';
+
+@theme {
+	/* System font stack: zero font downloads. */
+	--font-sans:
+		system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', 'Noto Sans Tamil', 'Latha',
+		sans-serif;
+}
+
+html {
+	color-scheme: light;
+}
